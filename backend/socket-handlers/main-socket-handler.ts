@@ -20,8 +20,27 @@ import jwt from "jsonwebtoken";
 import { Settings } from "../settings";
 import fs, { promises as fsAsync } from "fs";
 import path from "path";
+import { createTwoFactorAuth, verifyTwoFactorToken } from "../two-factor-auth";
+import type { Knex } from "knex";
 
 export class MainSocketHandler extends SocketHandler {
+    // ponytail: Dockge has one administrator; use per-user locks if multi-user auth is added.
+    private authQueue : Promise<void> = Promise.resolve();
+
+    private serializeAuth<Args extends unknown[], Result>(handler : (...args : Args) => Promise<Result>) {
+        return async (...args : Args) : Promise<Result> => {
+            const previous = this.authQueue;
+            let release : () => void = () => {};
+            this.authQueue = new Promise((resolve) => release = resolve);
+            await previous;
+            try {
+                return await handler(...args);
+            } finally {
+                release();
+            }
+        };
+    }
+
     create(socket : DockgeSocket, server : DockgeServer) {
 
         // ***************************
@@ -63,7 +82,7 @@ export class MainSocketHandler extends SocketHandler {
         });
 
         // Login by token
-        socket.on("loginByToken", async (token, callback) => {
+        socket.on("loginByToken", this.serializeAuth(async (token, callback) => {
             const clientIP = await server.getClientIP(socket);
 
             log.info("auth", `Login by token. IP=${clientIP}`);
@@ -118,10 +137,10 @@ export class MainSocketHandler extends SocketHandler {
                 });
             }
 
-        });
+        }));
 
         // Login
-        socket.on("login", async (data, callback) => {
+        socket.on("login", this.serializeAuth(async (data, callback) => {
             const clientIP = await server.getClientIP(socket);
 
             log.info("auth", `Login by username + password. IP=${clientIP}`);
@@ -145,54 +164,54 @@ export class MainSocketHandler extends SocketHandler {
 
             if (user) {
                 if (user.twofa_status === 0) {
-                    server.afterLogin(socket, user);
+                    await server.afterLogin(socket, user);
 
                     log.info("auth", `Successfully logged in user ${data.username}. IP=${clientIP}`);
 
-                    callback({
+                    return callback({
                         ok: true,
                         token: User.createJWT(user, server.jwtSecret),
                     });
                 }
 
-                if (user.twofa_status === 1 && !data.token) {
+                if (!data.token) {
 
                     log.info("auth", `2FA token required for user ${data.username}. IP=${clientIP}`);
 
-                    callback({
+                    return callback({
                         tokenRequired: true,
                     });
                 }
 
-                if (data.token) {
-                    // @ts-ignore
-                    const verify = notp.totp.verify(data.token, user.twofa_secret, twoFAVerifyOptions);
+                if (!await twoFaRateLimiter.pass(callback)) {
+                    return;
+                }
 
-                    if (user.twofa_last_token !== data.token && verify) {
-                        server.afterLogin(socket, user);
+                if (verifyTwoFactorToken(data.token, user.twofa_secret)) {
+                    const consumed = await R.knex("user")
+                        .where("id", user.id)
+                        .where((query : Knex.QueryBuilder) => query.whereNull("twofa_last_token").orWhereNot("twofa_last_token", data.token))
+                        .update({ twofa_last_token: data.token });
 
-                        await R.exec("UPDATE `user` SET twofa_last_token = ? WHERE id = ? ", [
-                            data.token,
-                            socket.userID,
-                        ]);
+                    if (consumed === 1) {
+                        await server.afterLogin(socket, user);
 
                         log.info("auth", `Successfully logged in user ${data.username}. IP=${clientIP}`);
 
-                        callback({
+                        return callback({
                             ok: true,
                             token: User.createJWT(user, server.jwtSecret),
                         });
-                    } else {
-
-                        log.warn("auth", `Invalid token provided for user ${data.username}. IP=${clientIP}`);
-
-                        callback({
-                            ok: false,
-                            msg: "authInvalidToken",
-                            msgi18n: true,
-                        });
                     }
                 }
+
+                log.warn("auth", `Invalid token provided for user ${data.username}. IP=${clientIP}`);
+
+                return callback({
+                    ok: false,
+                    msg: "authInvalidToken",
+                    msgi18n: true,
+                });
             } else {
 
                 log.warn("auth", `Incorrect username or password for user ${data.username}. IP=${clientIP}`);
@@ -204,10 +223,104 @@ export class MainSocketHandler extends SocketHandler {
                 });
             }
 
+        }));
+
+        socket.on("prepare2FA", async (currentPassword, callback) => {
+            try {
+                checkLogin(socket);
+                if (!await twoFaRateLimiter.pass(callback)) {
+                    return;
+                }
+
+                const user = await doubleCheckPassword(socket, currentPassword);
+                if (user.twofa_status === 1) {
+                    throw new Error("2FA is already enabled.");
+                }
+
+                callback({
+                    ok: true,
+                    ...createTwoFactorAuth(user.username),
+                });
+            } catch (e) {
+                callbackError(e, callback);
+            }
+        });
+
+        socket.on("save2FA", this.serializeAuth(async (currentPassword, token, secret, callback) => {
+            try {
+                checkLogin(socket);
+                if (!await twoFaRateLimiter.pass(callback)) {
+                    return;
+                }
+
+                const user = await doubleCheckPassword(socket, currentPassword);
+                if (user.twofa_status === 1) {
+                    throw new Error("2FA is already enabled.");
+                }
+                if (!verifyTwoFactorToken(token, secret)) {
+                    throw new Error("Invalid token.");
+                }
+
+                await server.initJWTSecret();
+                await R.exec("UPDATE `user` SET twofa_status = 1, twofa_secret = ?, twofa_last_token = ? WHERE id = ? ", [
+                    secret,
+                    token,
+                    user.id,
+                ]);
+
+                callback({
+                    ok: true,
+                    msg: "2FA Enabled.",
+                });
+                setImmediate(() => server.disconnectAllSocketClients(user.id));
+            } catch (e) {
+                callbackError(e, callback);
+            }
+        }));
+
+        socket.on("disable2FA", this.serializeAuth(async (currentPassword, token, callback) => {
+            try {
+                checkLogin(socket);
+                if (!await twoFaRateLimiter.pass(callback)) {
+                    return;
+                }
+
+                const user = await doubleCheckPassword(socket, currentPassword);
+                if (user.twofa_status !== 1 || user.twofa_last_token === token || !verifyTwoFactorToken(token, user.twofa_secret)) {
+                    throw new Error("Invalid token.");
+                }
+
+                await server.initJWTSecret();
+                await User.disableTwoFactorAuth(user.id);
+
+                callback({
+                    ok: true,
+                    msg: "2FA Disabled.",
+                });
+                setImmediate(() => server.disconnectAllSocketClients(user.id));
+            } catch (e) {
+                callbackError(e, callback);
+            }
+        }));
+
+        socket.on("twoFAStatus", async (callback) => {
+            try {
+                checkLogin(socket);
+                const user = await R.findOne("user", " id = ? AND active = 1 ", [
+                    socket.userID,
+                ]);
+
+                callback({
+                    ok: true,
+                    status: user?.twofa_status === 1,
+                });
+            } catch (e) {
+                callbackError(e, callback);
+            }
         });
 
         // Change Password
-        socket.on("changePassword", async (password, callback) => {
+        socket.on("changePassword", this.serializeAuth(async (password, callback) => {
             try {
                 checkLogin(socket);
 
@@ -237,7 +350,7 @@ export class MainSocketHandler extends SocketHandler {
                     });
                 }
             }
-        });
+        }));
 
         socket.on("getSettings", async (callback) => {
             try {

@@ -338,7 +338,7 @@ export default defineComponent({
                 token,
             }, (res) => {
                 if (res.tokenRequired) {
-                    callback(res);
+                    return callback(res);
                 }
 
                 if (res.ok) {

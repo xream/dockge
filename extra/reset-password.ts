@@ -44,6 +44,7 @@ export const main = async () => {
 
                 if (password === confirmPassword) {
                     await User.resetPassword(user.id, password);
+                    await User.disableTwoFactorAuth(user.id);
 
                     // Reset all sessions by reset jwt secret
                     await server.initJWTSecret();

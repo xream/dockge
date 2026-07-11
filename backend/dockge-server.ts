@@ -578,6 +578,7 @@ export class DockgeServer {
 
         jwtSecretBean.value = generatePasswordHash(genSecret());
         await R.store(jwtSecretBean);
+        this.jwtSecret = jwtSecretBean.value;
         return jwtSecretBean;
     }
 

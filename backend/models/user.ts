@@ -4,6 +4,12 @@ import { BeanModel } from "redbean-node/dist/bean-model";
 import { generatePasswordHash, shake256, SHAKE256_LENGTH } from "../password-hash";
 
 export class User extends BeanModel {
+    static async disableTwoFactorAuth(userID : number) {
+        await R.exec("UPDATE `user` SET twofa_status = 0, twofa_secret = NULL, twofa_last_token = NULL WHERE id = ? ", [
+            userID
+        ]);
+    }
+
     /**
      * Reset user password
      * Fix #1510, as in the context reset-password.js, there is no auto model mapping. Call this static function instead.
